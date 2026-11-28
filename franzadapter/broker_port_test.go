@@ -939,6 +939,49 @@ func TestFetchLoop_ReleasesGateOnlyAfterNextPoll(t *testing.T) {
 	}
 }
 
+// A poll that yields no record still holds a poller registration when franz-go
+// returned errors alone, so the loop must open the gate before it polls again,
+// or the next rebalance callback waits for ever on a poll that no record will
+// ever end.
+func TestFetchLoop_ReleasesGateAfterRecordlessPoll(t *testing.T) {
+	cases := map[string]kgo.Fetches{
+		"group session error": kgo.NewErrFetch(&kgo.ErrGroupSession{Err: errors.New("lost")}),
+		"partition error":     makeFetchesWithError(0, errors.New("broker gone")),
+		"nothing at all":      {},
+	}
+	for name, recordless := range cases {
+		t.Run(name, func(t *testing.T) {
+			adapter := NewCustom()
+			adapter.ctx = context.Background()
+			adapter.logger = &capturingLogger{}
+			var allows, fetchCalls atomic.Int32
+			releasedBeforeNextFetch := make(chan int32, 1)
+			adapter.allowRebalanceFn = func() { allows.Add(1) }
+			adapter.pollRecordsFn = func(ctx context.Context, _ int) kgo.Fetches {
+				switch fetchCalls.Add(1) {
+				case 1:
+					return recordless
+				case 2:
+					releasedBeforeNextFetch <- allows.Load()
+				}
+				<-ctx.Done()
+				return kgo.NewErrFetch(ctx.Err())
+			}
+			adapter.startFetchLoop()
+			defer stopFetchLoop(adapter)
+
+			select {
+			case released := <-releasedBeforeNextFetch:
+				if released != 1 {
+					t.Fatalf("AllowRebalance calls before the next fetch = %d (want 1)", released)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("the loop never fetched again")
+			}
+		})
+	}
+}
+
 // Exit paths can leave a poller registration held inside franz-go (a cancelled
 // or closed poll registers one before returning its fake fetch, and a record
 // dropped on the way out still holds the one from its fetch), so the loop must

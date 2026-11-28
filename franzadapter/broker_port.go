@@ -217,8 +217,7 @@ func (a *Adapter) runFetchLoop() {
 		case exit:
 			return
 		case record == nil:
-			// Empty poll: franz-go self-released its poller registration, so
-			// no gate is held and there is nothing to deliver.
+			a.allowRebalanceFn() // nothing to dispatch so don't block rebalances
 			continue
 		}
 
